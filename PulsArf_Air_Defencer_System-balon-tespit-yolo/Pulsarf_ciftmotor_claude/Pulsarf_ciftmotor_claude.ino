@@ -28,8 +28,8 @@
 #define IF_TYPE 1   // AccelStepper::DRIVER (STEP/DIR sürücü)
 
 // adım/sn. Motor yavaş tepki veriyorsa önce bunları artırın (bkz. Python'daki PID notları).
-const float MAX_SPEED_X = 30;
-const float MAX_SPEED_Y = 25;
+const float MAX_SPEED_X = 200;
+const float MAX_SPEED_Y = 75;
 // Not: MultiStepper ivme desteklemez, motorlar sabit MAX_SPEED ile döner.
 // Bu iki değer şu an etkisiz; ileride MultiStepper yerine her motor için ayrı
 // run() kullanılırsa işe yarar.

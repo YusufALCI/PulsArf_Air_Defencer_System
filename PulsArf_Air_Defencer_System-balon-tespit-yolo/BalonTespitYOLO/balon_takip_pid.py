@@ -56,9 +56,9 @@ CEKIRDEK = np.ones((5, 5), np.uint8)
 # ============================================================
 class PID:
     """Basit, motor takibi için yeterli PID.
-    - Çıkış sınırlama (motor/servo limitleri için)
-    - Integral anti-windup (hedef kaybolunca integral şişmesin)
-    - Ölü bölge (merkeze çok yakınken titremesin)
+- Çıkış sınırlama (motor/servo limitleri için)
+- Integral anti-windup (hedef kaybolunca integral şişmesin)
+- Ölü bölge (merkeze çok yakınken titremesin)
     """
 
     def __init__(self, kp, ki, kd, out_limit=10.0, i_limit=50.0, deadband=0.0):
@@ -133,12 +133,12 @@ class MotorSurucu:
     DİKKAT: Orijinal Pulsarf_ciftmotor.ino '<0,0>'ı yok sayar (MultiStepper), motor durmaz.
     Arduino'ya Pulsarf_ciftmotor_claude.ino yüklenmeli.
 
-    - port verilmezse kuru çalışma: komut gönderilmez, kod sadece kamerayla denenebilir.
-    - Hedef ölü bölgeye girince BİR KEZ '<0,0>' gönderir. Göndermezse motor, en son verilen
+- port verilmezse kuru çalışma: komut gönderilmez, kod sadece kamerayla denenebilir.
+- Hedef ölü bölgeye girince BİR KEZ '<0,0>' gönderir. Göndermezse motor, en son verilen
       göreli hedefe kadar gitmeye devam eder ve balonu geçer. Sıfırı tekrar tekrar göndermez.
-    - ters_x / ters_y: motor ters dönüyorsa kodda işaret aramadan çevirmek için.
-    - Arduino'nun Serial.print ile yazdıklarını okur (yazdir=True ise terminale basar).
-    - port 'loop://' gibi bir pyserial URL'si de olabilir (Arduino'suz deneme için).
+- ters_x / ters_y: motor ters dönüyorsa kodda işaret aramadan çevirmek için.
+- Arduino'nun Serial.print ile yazdıklarını okur (yazdir=True ise terminale basar).
+- port 'loop://' gibi bir pyserial URL'si de olabilir (Arduino'suz deneme için).
     """
 
     def __init__(self, port=None, baud=115200, ters_x=False, ters_y=False, yazdir=False,
@@ -284,8 +284,8 @@ def kutu_rengi(hsv, kutu, ic_pay=0.2, esik=RENK_ORANI):
 # ============================================================
 def sinif_gruplari(model):
     """Modeldeki sınıfları hedef (düşman) ve dost olarak ayırır.
-    - Kendi modelimiz (red_balloon / blue_balloon): kırmızı = hedef, mavi = dost.
-    - Open Images V7 ('Balloon'): renk ayrımı yok, her balon hedef, dost yok
+- Kendi modelimiz (red_balloon / blue_balloon): kırmızı = hedef, mavi = dost.
+- Open Images V7 ('Balloon'): renk ayrımı yok, her balon hedef, dost yok
       (bu durumda main() rengi HSV ile ayırır).
     Dönüş: (hedef_idleri, dost_idleri)"""
     def balon_mu(ad):
@@ -302,8 +302,8 @@ def sinif_gruplari(model):
 
 def tespitleri_ayir(result, hedef_siniflar, hsv=None):
     """YOLO sonucunu hedef / dost / belirsiz listelerine ayırır.
-    - hsv None: ayrım modelin sınıfına göre (red_balloon -> hedef, diğerleri -> dost).
-    - hsv verilirse: ayrım kutu içindeki renge göre (renk bilmeyen modeller için).
+- hsv None: ayrım modelin sınıfına göre (red_balloon -> hedef, diğerleri -> dost).
+- hsv verilirse: ayrım kutu içindeki renge göre (renk bilmeyen modeller için).
       Kırmızı -> hedef, mavi -> dost, ikisi de değilse -> belirsiz (kilitlenilmez).
     Her tespit: dict(id, cx, cy, kutu, conf, alan). YOLO kutuyu zaten
     xywh (orta_x, orta_y, genişlik, yükseklik) olarak verir — orta nokta hazır."""
@@ -394,9 +394,9 @@ def dost_hatta_mi(dostlar, merkez, pay=10):
 
 class MerkezTakip:
     """Kilitli hedefin orta noktasını kareler boyunca izler.
-    - iz: son N orta nokta (ekranda kuyruk olarak çizilir)
-    - hız: piksel/saniye (son iki ölçümden, yumuşatılmış)
-    - tahmin: hedefin 'onde' saniye sonra nerede olacağı (sabit hız varsayımı).
+- iz: son N orta nokta (ekranda kuyruk olarak çizilir)
+- hız: piksel/saniye (son iki ölçümden, yumuşatılmış)
+- tahmin: hedefin 'onde' saniye sonra nerede olacağı (sabit hız varsayımı).
       Kamera -> model -> motor zincirindeki gecikmeyi telafi etmek için kullanılır."""
 
     def __init__(self, uzunluk=30, yumusatma=0.5):
@@ -477,6 +477,9 @@ def main():
     ap.add_argument("--ayna", action=argparse.BooleanOptionalAction, default=True,
                     help="görüntüyü yatay aynala (eski koddaki cv2.flip gibi). "
                          "Varsayılan açık; kapatmak için --no-ayna")
+    ap.add_argument("--ayna-y", action=argparse.BooleanOptionalAction, default=False,
+                    help="görüntüyü dikey aynala (yukarı-aşağı çevir). Varsayılan kapalı (açıkken görüntü "
+                         "tepe taklak oluyordu); açmak için --ayna-y")
     ap.add_argument("--onde", type=float, default=0.0,
                     help="saniye: PID'e hedefin bu kadar sonraki tahmini yerini ver (ör. 0.1). 0 = kapalı")
     # PID / motor ayarları (sahada kodu değiştirmeden ayarlamak için)
@@ -565,6 +568,8 @@ def main():
                 break
             if args.ayna:
                 frame = cv2.flip(frame, 1)
+            if args.ayna_y:
+                frame = cv2.flip(frame, 0)   # Y aynalaması: yukarı-aşağı çevir
             H, W = frame.shape[:2]
             merkez = (W / 2, H / 2)
             hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
@@ -633,8 +638,11 @@ def main():
                 # X hatası ters çevrilir; böylece --ayna / --no-ayna motor yönünü bozmaz.
                 hata_x_motor = hata_x if args.ayna else -hata_x
                 dx = round(pid_pan.update(hata_x_motor))
-                # Görüntüde Y aşağı doğru artar; motor yukarı dönsün diye eksi
-                dy = round(-pid_tilt.update(hata_y))
+                # Görüntüde Y aşağı doğru artar; motor yukarı dönsün diye eksi.
+                # Dikey motor yönü sahada ters çıktığı için Y hatası ters çevrilir (--ters-x yazmaya
+                # gerek kalmasın diye kodda). X'teki gibi --ayna-y / --no-ayna-y motor yönünü bozmaz.
+                hata_y_motor = hata_y if args.ayna_y else -hata_y
+                dy = round(-pid_tilt.update(hata_y_motor))
                 # İkisi de 0 ise (ölü bölge) MotorSurucu bir kez '<0,0>' gönderip motoru durdurur
                 gonderilen = motor.gonder(dx, dy)
                 if gonderilen and args.yazdir:
