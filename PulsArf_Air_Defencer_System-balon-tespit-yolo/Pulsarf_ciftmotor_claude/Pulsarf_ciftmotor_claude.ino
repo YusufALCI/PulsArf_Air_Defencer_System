@@ -5,6 +5,7 @@
 // Protokol (PC -> Arduino, 115200 baud):
 //   "<dy,dx>"  dy, dx = motorun ŞU ANKİ konumuna göre GÖRELİ adım sayısı (önce Y, sonra X)
 //   "<0,0>"    = olduğun yerde dur
+//   "<ATES>"   = tetiği çek ve bırak (steppers.run() bloklanmaz, "ATES_OK" yanıtı döner)
 //
 // Orijinale göre değişenler:
 //   1) <0,0> artık motoru durduruyor. Orijinalde MultiStepper::moveTo() tüm mesafeler 0
@@ -19,6 +20,7 @@
 
 #include <AccelStepper.h>
 #include <MultiStepper.h>
+#include <Servo.h>
 
 // PIN ÇAKIŞMASINI ÖNLEMEK İÇİN PINLERİ DÜZELTTİK:
 #define DIR_Y 2
@@ -26,6 +28,16 @@
 #define DIR_X 4
 #define STEP_X 3
 #define IF_TYPE 1   // AccelStepper::DRIVER (STEP/DIR sürücü)
+
+// --- TETİK SERVO AYARLARI ---
+// Pin 9: Timer1 pini, step motor pinleriyle (2,3,4,5) çakışmaz.
+#define PIN_TETIK 9
+const int SERVO_BEKLE_ACI = 0;            // Boşta bekleme açısı (derece)
+const int SERVO_ATES_ACI  = 60;           // Tetiği çeken açı (derece)
+const unsigned long TETIK_SURE_MS = 250;  // Basılı tutup geri bırakma süresi (ms)
+
+const char ATES[]    = "ATES";
+const char ATES_OK[] = "ATES_OK";
 
 // adım/sn. Motor yavaş tepki veriyorsa önce bunları artırın (bkz. Python'daki PID notları).
 const float MAX_SPEED_X = 200;
@@ -46,10 +58,13 @@ AccelStepper mX(IF_TYPE, STEP_X, DIR_X);
 AccelStepper mY(IF_TYPE, STEP_Y, DIR_Y);
 
 MultiStepper steppers;
+Servo tetikServo;
 
 String buf = "";
 bool okuyor = false;            // '<' görüldü, '>' bekleniyor
 unsigned long sonKomut = 0;     // son geçerli komutun zamanı (0 = bekleyen hareket yok)
+bool tetikAktif = false;
+unsigned long tetikBaslangic = 0;
 
 void dur() {
   // setCurrentPosition: hedefi mevcut konuma çeker ve hızı 0 yapar -> motor bu adımda durur.
@@ -57,7 +72,33 @@ void dur() {
   mX.setCurrentPosition(mX.currentPosition());
 }
 
+void tetikBaslat() {
+  // Zaten tetik çekiliyken ikinci <ATES> gelirse mevcut atış süresini bozma
+  if (tetikAktif) {
+    Serial.println(ATES_OK);
+    return;
+  }
+  tetikAktif = true;
+  tetikBaslangic = millis();
+  tetikServo.write(SERVO_ATES_ACI);
+  Serial.println(ATES_OK);   // Python --yazdir ile terminalde görünür
+}
+
+void tetikGuncelle() {
+  if (!tetikAktif) return;
+  if (millis() - tetikBaslangic >= TETIK_SURE_MS) {
+    tetikAktif = false;
+    tetikServo.write(SERVO_BEKLE_ACI);
+  }
+}
+
 void komutIsle() {
+  // <ATES> paketi: hareket komutu değil; sonKomut zaman aşımını etkilemez
+  if (buf == ATES) {
+    tetikBaslat();
+    return;
+  }
+
   int k = buf.indexOf(',');
   if (k <= 0) {
     return;                     // virgül yok / başta: bozuk komut
@@ -83,6 +124,10 @@ void komutIsle() {
 
 void setup() {
   Serial.begin(115200);
+
+  // attach öncesi yazınca açılışta varsayılan 90° sıçraması yapmaz
+  tetikServo.write(SERVO_BEKLE_ACI);
+  tetikServo.attach(PIN_TETIK);
 
   mX.setMaxSpeed(MAX_SPEED_X);
   mX.setAcceleration(ACCEL_X);
@@ -124,6 +169,9 @@ void loop() {
     dur();
     sonKomut = 0;
   }
+
+  // Tetik zamanlayıcısı — steppers.run()'ı bloklamadan, delay() kullanmadan
+  tetikGuncelle();
 
   // Motorların hedefe ulaşabilmesi için her döngüde çağrılmalı
   steppers.run();

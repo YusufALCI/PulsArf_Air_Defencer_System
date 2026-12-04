@@ -1,8 +1,11 @@
 """
 Çelik Kubbe - Balon tespiti (YOLO veya HSV) + orta nokta + PID ile pan/tilt takip
 
+Kurulum (test bilgisayarında bir kez):
+    pip install ultralytics opencv-python pyserial lap keyboard
+
 Çalıştırma:
-    python balon_takip_pid.py                                 # YOLO (Open Images V7 'Balloon') + HSV ile renk ayrımı
+    python balon_takip_pid.py                                 # AIModels/balon_kirmizi_mavi_yolov8n.pt ile çalışır
     python balon_takip_pid.py --model best.pt                 # kendi eğittiğiniz red/blue balon modeli
     python balon_takip_pid.py --yontem hsv                    # YOLO'suz, eski PulsarfBaloonTespit.py yöntemi
     python balon_takip_pid.py --kamera 1                      # Arduino portunu kendisi bulur, görüntü aynalı
@@ -11,6 +14,12 @@
     python balon_takip_pid.py --port yok                      # Arduino'suz (kuru) deneme
     python balon_takip_pid.py --port COM9 --yazdir            # komutları ve Arduino çıktısını terminale yaz
     python balon_takip_pid.py --port COM9 --ters-x            # pan motoru ters dönüyorsa
+    python balon_takip_pid.py --tetik-test                     # kamera/YOLO açmadan sadece tetiği dene
+
+Tuşlar (`keyboard` kuruluysa kamera penceresi odakta olmasa da çalışır):
+    [E] emniyet aç/kapat (başlangıç KAPALI)   [M] mod: MANUEL <-> OTOMATİK
+    [K] elle ateş                             [Q] çıkış
+Ateş emniyet ACIK değilken ya da nişangah dost (mavi) balonun üstündeyken gönderilmez.
 
 Akış:  kamera karesi
        -> tespit: YOLO + ByteTrack (bulamazsa HSV maske yedeği)   ya da   HSV maske + kontur (eski kod)
@@ -22,7 +31,9 @@ Mavi balonlar ekranda DOST olarak gösterilir, kilitlenilmez.
 """
 
 import argparse
+import math
 import os
+import threading
 import time
 
 import cv2
@@ -32,6 +43,11 @@ try:
     import serial  # pyserial
 except ImportError:
     serial = None
+
+try:
+    import keyboard  # global klavye dinleme (pencere odakta olmasa da tuş yakalar)
+except ImportError:
+    keyboard = None
 
 # YOLO (ultralytics) main() içinde, sadece --yontem yolo seçilince yüklenir.
 # Böylece --yontem hsv ultralytics kurulu olmayan bilgisayarda da çalışır.
@@ -179,6 +195,20 @@ class MotorSurucu:
         self.ser.reset_input_buffer()
         print(f"[OK] Arduino bağlantısı: {port} @ {baud}")
 
+    def atesle(self, komut="<ATES>"):
+        """Ateşleme komutunu ('<ATES>') Arduino'ya gönderir (gonder() fonksiyonundan önce).
+        Kuru çalışmada (port yok) çökmeden True döner, böylece mantık test edilebilir.
+        Dönüş: gönderildiyse True, seri hat meşgulse False."""
+        if self.ser is not None:
+            try:
+                self.ser.write(komut.encode())
+            except serial.SerialTimeoutException:
+                return False       # Arduino tamponu dolu: bu komut düştü, çağıran tekrar denesin
+        self.son_metin = komut
+        if self.yazdir:
+            print(f"[Komut] {komut}")
+        return True
+
     def gonder(self, dx, dy):
         """Komutu gönderir. Gönderdiyse komut metnini, göndermediyse None döndürür."""
         if self.xy_degistir:
@@ -222,6 +252,177 @@ class MotorSurucu:
             print(f"[UYARI] Durdurma komutu gönderilemedi: {e}")
         finally:
             self.ser.close()
+
+
+# ============================================================
+# TETİK KONTROL (emniyet + manuel/otomatik ateş)
+# ============================================================
+class TetikKontrol:
+    """Ateş kararını verir, komutu MotorSurucu üzerinden Arduino'ya yazar ('<ATES>').
+
+    Üç kat güvenlik, hepsi birden sağlanmadan ateş edilmez:
+- emniyet: başlangıçta KAPALI (kilitli), [E] ile açılır. Kapalıyken hiçbir ateş gitmez.
+- dost_engel: nişangah dost (mavi) balonun üstündeyse ateş edilmez (dost_hatta_mi).
+- bekleme_sn: iki atış arası zorunlu bekleme; tek tuşa basmak seri atış yapmaz.
+
+    Mod:
+- MANUEL (varsayılan): sadece [K] ile atesle() çağrılır.
+- OTOMATİK: PID hatası tolerans_px içinde ÜST ÜSTE kilit_kare kare kalırsa kendi ateş eder.
+      Tek karelik tespit sıçraması tetiklemesin diye kare sayacı kullanılır; hedef
+      toleranstan çıkarsa ya da kaybolursa (sifirla) sayaç başa döner.
+    """
+
+    def __init__(self, motor, tolerans_px=20.0, kilit_kare=8, bekleme_sn=1.5,
+                 komut="<ATES>", yazdir=False):
+        self.motor = motor             # MotorSurucu, ham pyserial nesnesi veya None (kuru)
+        self.tolerans_px = float(tolerans_px)
+        self.kilit_kare = int(kilit_kare)
+        self.bekleme_sn = float(bekleme_sn)
+        self.komut = komut
+        self.yazdir = yazdir
+
+        self.emniyet_acik = False      # güvenli başlangıç: kilitli
+        self.otomatik = False          # False: Manuel [K], True: Otomatik [PID kilidi]
+        self.sayac = 0                 # tolerans içinde geçen üst üste kare sayısı
+        self.son_atis_t = None         # son başarılı atışın zamanı (monotonic)
+        self.son_ates_ekran_t = None   # HUD'daki "ATES EDILDI!" yazısının zamanı
+        self.atis_sayisi = 0
+
+    def emniyet_degistir(self):
+        """[E] tuşu: emniyeti açar/kapatır. Yeni durumu döner."""
+        self.emniyet_acik = not self.emniyet_acik
+        self.sayac = 0                 # emniyet değişiminde eski kilit sayacı geçersiz
+        return self.emniyet_acik
+
+    def mod_degistir(self):
+        """[M] tuşu: manuel <-> otomatik. Yeni durumu döner (True = otomatik)."""
+        self.otomatik = not self.otomatik
+        self.sayac = 0
+        return self.otomatik
+
+    def sifirla(self):
+        """Hedef kaybolduğunda: otomatik kilit sayacını başa al."""
+        self.sayac = 0
+
+    def kalan_bekleme(self, now=None):
+        """İki atış arası kalan zorunlu bekleme süresi (saniye, en az 0.0)."""
+        if self.son_atis_t is None:
+            return 0.0
+        now = time.monotonic() if now is None else now
+        return max(0.0, self.bekleme_sn - (now - self.son_atis_t))
+
+    def ates_gosterge_aktif(self, sure=0.6):
+        """Son atıştan bu yana 'sure' saniyeden az geçtiyse True (HUD yazısı için)."""
+        if self.son_ates_ekran_t is None:
+            return False
+        return (time.monotonic() - self.son_ates_ekran_t) < sure
+
+    def _komut_gonder(self):
+        """Ateş komutunu yazar. MotorSurucu.atesle(), ham pyserial nesnesi ve None ile uyumlu."""
+        if self.motor is None:
+            return True                                  # kuru çalışma: mantık test edilebilsin
+        if hasattr(self.motor, "atesle"):
+            return bool(self.motor.atesle(self.komut))
+        try:
+            self.motor.write(self.komut.encode())         # doğrudan verilen pyserial nesnesi
+        except Exception as e:
+            print(f"[UYARI] Ates komutu gönderilemedi: {e}")
+            return False
+        return True
+
+    def atesle(self, dost_engel=False):
+        """Tek atış denemesi (manuel [K] ya da otomatik kilit). Ateş ettiyse True.
+        Emniyet kapalıysa, dost hattaysa ya da bekleme dolmadıysa False döner."""
+        if not self.emniyet_acik or dost_engel:
+            return False
+        if self.kalan_bekleme() > 0.0:
+            return False
+        if not self._komut_gonder():
+            return False
+        now = time.monotonic()
+        self.son_atis_t = now
+        self.son_ates_ekran_t = now
+        self.atis_sayisi += 1
+        self.sayac = 0                 # atıştan sonra kilit baştan kurulsun
+        if self.yazdir:
+            print(f"[ATES] {self.komut} | toplam atis: {self.atis_sayisi}")
+        return True
+
+    def guncelle_otomatik(self, hedef_var, hata_x, hata_y, dost_engel=False):
+        """Her karede çağrılır. Otomatik modda hedef tolerans içinde kilit_kare kare
+        kalırsa ateş eder. Ateş ettiyse True."""
+        if not (self.emniyet_acik and self.otomatik and hedef_var) or dost_engel:
+            self.sayac = 0
+            return False
+        if math.hypot(hata_x, hata_y) <= self.tolerans_px:
+            self.sayac = min(self.sayac + 1, self.kilit_kare)
+            if self.sayac >= self.kilit_kare:
+                return self.atesle(dost_engel=dost_engel)
+            return False
+        self.sayac = 0                 # tolerans dışına çıktı: kilit bozuldu
+        return False
+
+
+class KlavyeDinleyici:
+    """`keyboard` kütüphanesi ile global tuş yakalar (OpenCV penceresi odakta olmasa da çalışır).
+    - Callback doğrudan seri porta yazmaz; yalnızca iş parçacığı güvenli kuyruğa tuş ekler.
+      Böylece ana döngüdeki MotorSurucu yazmalarıyla çakışma (race condition) olmaz.
+    - Tuş basılı tutulursa bırakılana kadar tek basış sayar (emniyet/mod titremesini önler).
+    - `keyboard` yoksa veya hook kurulamazsa sessizce cv2.waitKey yedeğine düşer."""
+
+    def __init__(self, tuslar=("k", "e", "m", "q")):
+        self.aktif = False
+        self._lock = threading.Lock()
+        self._bekleyen = []
+        self._basili = set()
+        self._hooklar = []
+        if keyboard is None:
+            print("[UYARI] 'keyboard' yüklü değil (pip install keyboard). "
+                  "Tuşlar sadece kamera penceresi seçiliyken çalışır.")
+            return
+        try:
+            for t in tuslar:
+                self._hooklar.append(keyboard.on_press_key(t, self._basildi, suppress=False))
+                self._hooklar.append(keyboard.on_release_key(t, self._birakildi, suppress=False))
+            self.aktif = True
+            print("[OK] Global klavye dinleme aktif (keyboard): [K] ates  [E] emniyet  [M] mod  [Q] cikis")
+        except Exception as e:
+            self.kapat()
+            print(f"[UYARI] Global klavye dinleme başlatılamadı ({e}). "
+                  "Tuşlar sadece kamera penceresi seçiliyken çalışır.")
+
+    def _basildi(self, olay):
+        tus = (getattr(olay, "name", "") or "").lower()
+        with self._lock:
+            if tus and tus not in self._basili:
+                self._basili.add(tus)
+                self._bekleyen.append(tus)
+
+    def _birakildi(self, olay):
+        tus = (getattr(olay, "name", "") or "").lower()
+        with self._lock:
+            self._basili.discard(tus)
+
+    def tuslari_al(self):
+        """Son kareden beri yeni basılan tuşları sırayla döndürür ve kuyruğu temizler."""
+        with self._lock:
+            if not self._bekleyen:
+                return []
+            sonuc = list(self._bekleyen)
+            self._bekleyen.clear()
+            return sonuc
+
+    def kapat(self):
+        """Çıkışta eklenen klavye hook'larını temizler."""
+        if keyboard is None:
+            return
+        for h in self._hooklar:
+            try:
+                keyboard.unhook(h)
+            except Exception:
+                pass
+        self._hooklar.clear()
+        self.aktif = False
 
 
 # ============================================================
@@ -431,18 +632,68 @@ class MerkezTakip:
 
 
 def model_yolu(ad):
-    """Sadece dosya adı verildiyse (yolov8n-oiv7.pt) ve terminalin klasöründe yoksa, modeli bu
-    .py dosyasının klasöründe arar (yoksa oraya indirir). Aksi halde ultralytics modeli terminal
-    hangi klasördeyse (ör. VS Code'un kurulum klasörü) oraya indirir."""
+    """Sadece dosya adı verildiyse ve terminalin klasöründe yoksa, modeli sırasıyla bu .py
+    dosyasının klasöründe ve bir üstteki AIModels/ klasöründe arar (yoksa .py klasörüne indirir)."""
     if os.path.dirname(ad) or os.path.exists(ad):
         return ad
-    return os.path.join(os.path.dirname(os.path.abspath(__file__)), ad)
+    klasor = os.path.dirname(os.path.abspath(__file__))
+    aday = os.path.join(klasor, ad)
+    if os.path.exists(aday):
+        return aday
+    ai_aday = os.path.normpath(os.path.join(klasor, "..", "AIModels", ad))
+    if os.path.exists(ai_aday):
+        return ai_aday
+    return aday
 
 
 def kutu_ciz(frame, t, renk, yazi, kalin=2):
     x1, y1, x2, y2 = t["kutu"]
     cv2.rectangle(frame, (x1, y1), (x2, y2), renk, kalin)
     cv2.putText(frame, yazi, (x1, max(y1 - 6, 12)), cv2.FONT_HERSHEY_SIMPLEX, 0.5, renk, 2)
+
+
+# ============================================================
+# Tetik testi (kamera ve YOLO olmadan)
+# ============================================================
+def tetik_test_modu(args):
+    """--tetik-test: sadece MotorSurucu + TetikKontrol ile terminalden tetiği dener.
+    Kamera/YOLO açılmaz; Arduino kablosunu ve emniyet mantığını masa başında denemek için."""
+    motor = MotorSurucu(args.port, args.baud, args.ters_x, args.ters_y, args.yazdir,
+                        args.xy_degistir)
+    tetik = TetikKontrol(motor, tolerans_px=args.tetik_tolerans, kilit_kare=args.tetik_kare,
+                         bekleme_sn=args.tetik_bekleme, yazdir=args.yazdir)
+    print("\n--- TETIK TEST MODU ---")
+    print("[e] emniyet | [m] mod | [k] atesle | [q] cikis")
+    try:
+        while True:
+            tetik_durum = "ACIK" if tetik.emniyet_acik else "KAPALI"
+            mod_durum = "OTO" if tetik.otomatik else "MANUEL"
+            try:
+                tus = input(f"[emniyet {tetik_durum} | mod {mod_durum} | "
+                            f"atis {tetik.atis_sayisi}] > ").strip().lower()
+            except EOFError:
+                break
+            if tus == "q":
+                break
+            elif tus == "e":
+                print("Emniyet:", "ACIK" if tetik.emniyet_degistir() else "KAPALI")
+            elif tus == "m":
+                print("Mod:", "OTOMATIK" if tetik.mod_degistir() else "MANUEL")
+            elif tus == "k":
+                if tetik.atesle():
+                    print(f"ATES EDILDI! (toplam {tetik.atis_sayisi})")
+                elif not tetik.emniyet_acik:
+                    print("Ates yok: emniyet KAPALI ([e] ile ac)")
+                else:
+                    print(f"Ates yok: bekleme {tetik.kalan_bekleme():.1f} sn")
+            elif tus:
+                print("Bilinmeyen tus. [e] emniyet | [m] mod | [k] atesle | [q] cikis")
+            motor.oku()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        motor.kapat()
+        print("Tetik test modu kapatildi.")
 
 
 # ============================================================
@@ -501,7 +752,20 @@ def main():
                     help="renk maskesi penceresini göster (programın kırmızı | mavi gördüğü yerler beyaz)")
     ap.add_argument("--yazdir", action="store_true",
                     help="gönderilen her komutu ve Arduino çıktısını terminale yaz")
+    # Tetik (ateş) ayarları
+    ap.add_argument("--tetik-tolerans", type=float, default=20.0,
+                    help="piksel; otomatik modda nişangah hedefe bu kadar yakınsa kilit sayılır")
+    ap.add_argument("--tetik-kare", type=int, default=8,
+                    help="otomatik modda ateş için tolerans içinde geçmesi gereken üst üste kare sayısı")
+    ap.add_argument("--tetik-bekleme", type=float, default=1.5,
+                    help="saniye; iki atış arası zorunlu bekleme")
+    ap.add_argument("--tetik-test", action="store_true",
+                    help="kamera ve YOLO açmadan sadece tetiği terminalden dene")
     args = ap.parse_args()
+
+    if args.tetik_test:
+        tetik_test_modu(args)
+        return
 
     yolo = args.yontem == "yolo"
     takip_acik = yolo and args.takipci != "yok"
@@ -530,7 +794,7 @@ def main():
     else:
         print("Yöntem: HSV renk maskesi (YOLO kapalı). Kırmızı -> hedef, mavi -> dost")
 
-    kaynak = int(1) if str(args.kamera).isdigit() else args.kamera
+    kaynak = int(args.kamera) if str(args.kamera).isdigit() else args.kamera
     cap = cv2.VideoCapture(kaynak)
     if not cap.isOpened() and isinstance(kaynak, int) and os.name == "nt":
         # Windows'ta varsayılan yöntem ikinci/USB kamerayı bazen açamıyor; DirectShow ile dene
@@ -552,6 +816,10 @@ def main():
     pid_pan = PID(args.kp, args.ki, args.kd, out_limit=args.max_adim, deadband=args.olu_bolge)
     pid_tilt = PID(args.kp, args.ki, args.kd, out_limit=args.max_adim, deadband=args.olu_bolge)
     iz = MerkezTakip()
+    tetik = TetikKontrol(motor, tolerans_px=args.tetik_tolerans, kilit_kare=args.tetik_kare,
+                         bekleme_sn=args.tetik_bekleme, yazdir=args.yazdir)
+    klavye = KlavyeDinleyici(("k", "e", "m", "q"))
+    print("Tetik: emniyet KAPALI, mod MANUEL | [E] emniyet  [M] mod  [K] ates  [Q] cikis")
 
     def skor(t):
         return f"{t['conf']:.2f}" if t.get("kaynak") == "YOLO" else f"HSV {t['alan']:.0f}px"
@@ -620,6 +888,10 @@ def main():
                 if t is not tespit:
                     kutu_ciz(frame, t, (0, 0, 200), f"hedef {skor(t)}", kalin=1)
 
+            # Nişangah dost balonun üstünde mi? Otomatik ve manuel tetik aynı kontrolü kullansın
+            # diye takip/tetik bloğundan ÖNCE bir kez hesaplanır.
+            dost_engel = dost_hatta_mi(dostlar, merkez)
+
             # ---------------- Takip + motor ----------------
             if tespit:
                 if kayip_sayac >= KAYIP_KARE:     # yeni kilit: eski izi temizle
@@ -649,6 +921,10 @@ def main():
                     print(f"Balon: ({cx:.0f}, {cy:.0f}) | Hata: ({hata_x:+.0f}, {hata_y:+.0f}) "
                           f"| Komut: {gonderilen}")
 
+                # Otomatik tetik: hata tolerans içinde üst üste yeterince kare kalırsa ateş eder.
+                # Manuel modda ya da emniyet kapalıyken hiçbir şey yapmaz.
+                tetik.guncelle_otomatik(True, hata_x, hata_y, dost_engel=dost_engel)
+
                 # Çizimler: kilitli kutu, orta nokta, iz, tahmin, hata çizgisi
                 kimlik = f" ID {tespit['id']}" if tespit["id"] is not None else ""
                 kutu_ciz(frame, tespit, (0, 0, 255), f"KILIT{kimlik}  {skor(tespit)}", kalin=3)
@@ -664,6 +940,7 @@ def main():
                 cv2.putText(frame, f"hiz ({iz.vx:+.0f},{iz.vy:+.0f}) px/s   komut {motor.son_metin}",
                             (10, 50), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 255), 2)
             else:
+                tetik.sifirla()                   # hedef yok: otomatik kilit sayacı başa döner
                 kayip_sayac += 1
                 if kayip_sayac == KAYIP_KARE:     # birkaç kare görmezse dur, PID'i ve kilidi sıfırla
                     pid_pan.reset()
@@ -677,9 +954,31 @@ def main():
             motor.oku()
 
             # Güvenlik göstergesi: nişangah dost balonun üstündeyse
-            if dost_hatta_mi(dostlar, merkez):
-                cv2.putText(frame, "DOST HATTA - ATES YOK", (10, H - 15),
+            if dost_engel:
+                cv2.putText(frame, "DOST HATTA - ATES YOK", (10, H - 45),
                             cv2.FONT_HERSHEY_SIMPLEX, 0.8, (255, 120, 0), 2)
+
+            # ---------------- Tetik göstergeleri ----------------
+            if tetik.emniyet_acik:
+                cv2.putText(frame, "EMNIYET: ACIK", (10, 75),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 0, 255), 2)
+            else:
+                cv2.putText(frame, "EMNIYET: KAPALI", (10, 75),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 0), 2)
+            if tetik.otomatik:
+                mod_yazi = f"MOD: OTO ({tetik.sayac}/{tetik.kilit_kare})"
+                mod_renk = (0, 165, 255)
+            else:
+                mod_yazi = "MOD: MANUEL"
+                mod_renk = (255, 255, 255)
+            cv2.putText(frame, f"{mod_yazi}   ATIS: {tetik.atis_sayisi}", (10, 100),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.6, mod_renk, 2)
+            if tetik.ates_gosterge_aktif():
+                # Nişangahın hemen üstü: üstteki hata/hız satırlarıyla çakışmayan boş bant
+                cv2.putText(frame, "ATES EDILDI!", (int(W / 2) - 130, int(H / 2) - 40),
+                            cv2.FONT_HERSHEY_SIMPLEX, 1.1, (0, 0, 255), 3)
+            cv2.putText(frame, "[E] Emniyet  [M] Mod  [K] Ates  [Q] Cikis", (10, H - 15),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.5, (200, 200, 200), 1)
 
             # nişangah
             cv2.drawMarker(frame, (int(merkez[0]), int(merkez[1])), (255, 255, 255),
@@ -694,10 +993,39 @@ def main():
             fps_t = now
 
             cv2.imshow("Celik Kubbe - Balon Takip", frame)
-            if cv2.waitKey(1) & 0xFF == ord("q"):
+            cv_tus = cv2.waitKey(1) & 0xFF
+            # Global `keyboard` aktifse çift tetiklemeyi önlemek için tuşları ondan oku;
+            # değilse OpenCV penceresinden (cv2.waitKey) oku.
+            if klavye.aktif:
+                tuslar = klavye.tuslari_al()
+            elif cv_tus in (ord("q"), ord("e"), ord("E"), ord("m"), ord("M"), ord("k"), ord("K")):
+                tuslar = [chr(cv_tus).lower()]
+            else:
+                tuslar = []
+
+            cikis = False
+            for tus in tuslar:
+                if tus == "q":
+                    cikis = True
+                    break
+                elif tus == "e":
+                    print("[Tetik] Emniyet:", "ACIK" if tetik.emniyet_degistir() else "KAPALI")
+                elif tus == "m":
+                    print("[Tetik] Mod:", "OTOMATIK" if tetik.mod_degistir() else "MANUEL")
+                elif tus == "k":                  # K: kullanıcıdan elle ateşleme
+                    if tetik.atesle(dost_engel=dost_engel):
+                        print(f"[Tetik] ATES EDILDI! (toplam atis: {tetik.atis_sayisi})")
+                    elif not tetik.emniyet_acik:
+                        print("[Tetik] Ates yok: emniyet KAPALI ([E] ile ac)")
+                    elif dost_engel:
+                        print("[Tetik] Ates yok: DOST HATTA")
+                    else:
+                        print(f"[Tetik] Ates yok: bekleme {tetik.kalan_bekleme():.1f} sn")
+            if cikis:
                 break
     finally:
-        # Hata / Ctrl+C olsa bile motor durdurulur ve port kapatılır
+        # Hata / Ctrl+C olsa bile klavye hook'u temizlenir, motor durdurulur ve port kapatılır
+        klavye.kapat()
         motor.kapat()
         cap.release()
         cv2.destroyAllWindows()
