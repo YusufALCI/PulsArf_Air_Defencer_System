@@ -45,7 +45,7 @@
 //   1 = 360° sürekli dönen (continuous rotation) servo.
 //       writeMicroseconds ile hız kontrolü yapar: 1500us = DUR,
 //       <ATES> gelince 1 tam tur süresi kadar dönüp tekrar DUR konumuna çekilir.
-#define SERVO_360_MODU 0
+#define SERVO_360_MODU 1
 
 #if SERVO_360_MODU == 0
   // --- 180° POZISYONEL SERVO ---
